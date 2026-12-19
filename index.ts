@@ -5,9 +5,9 @@
  *  - Floatplane API client + endpoints and OIDC device flow
  *  - Auth context (SessionProvider / useSession) and token refresh
  *  - Floatplane query hooks (content, delivery, progress, history)
- *  - TV connection server (TCP + Bonjour/Zeroconf)
+ *  - TV ↔ phone companion protocol (native-free; each app brings its own sockets)
  *  - Secure storage hook, theme context/hooks, shared colors
- *  - Floatplane/TV protocol types
+ *  - Floatplane API types
  *
  * Note: the `creator-list.interface` and `subscriptions.interface` modules
  * intentionally collide with the content-side names in `video.interface`
@@ -21,7 +21,14 @@
 // Constants
 // ---------------------------------------------------------------------------
 
-export { API_BASE_URL, OIDC_CLIENT_ID, OIDC_SCOPE, OIDC_DEVICE_AUTH_ENDPOINT, OIDC_TOKEN_ENDPOINT } from './constants/api';
+export {
+  API_BASE_URL,
+  OIDC_CLIENT_ID,
+  OIDC_SCOPE,
+  OIDC_DEVICE_AUTH_ENDPOINT,
+  OIDC_DEVICE_VERIFICATION_URL,
+  OIDC_TOKEN_ENDPOINT,
+} from './constants/api';
 export { Colors } from './constants/colors';
 
 // ---------------------------------------------------------------------------
@@ -30,9 +37,7 @@ export { Colors } from './constants/colors';
 
 export * from './types/api-response.interface';
 export * from './types/history.interface';
-export * from './types/message.interface';
 export * from './types/status.interface';
-export * from './types/tv-device.interface';
 export * from './types/user.interface';
 export * from './types/video-delivery.interface';
 export * from './types/video-post.interface';
@@ -74,10 +79,10 @@ export { fetchSubscriptions, useGetSubscriptions } from './auth/useGetSubscripti
 export { SessionProvider, useSession, type AuthState } from './auth/auth.context';
 
 // ---------------------------------------------------------------------------
-// TV connection (TCP server on port 9999 + Bonjour discovery)
+// TV ↔ phone companion protocol (Bonjour `_sinkplane._tcp` + one JSON line each way over TCP)
 // ---------------------------------------------------------------------------
 
-export { useTVServer } from './connection/useTVServer';
+export * from './companion/protocol';
 
 // ---------------------------------------------------------------------------
 // Theme
