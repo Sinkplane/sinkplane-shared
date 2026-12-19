@@ -7,14 +7,14 @@ Extracted from sinkplane-tv — contains everything that is app-shell independen
 | Area | Contents |
 |---|---|
 | `auth` | `SessionProvider` / `useSession` auth context, `authenticatedFetch` API client (Bearer auth + browser UA, 401 refresh-retry), OIDC device flow, username/password login (`passwordLogin.ts`: Turnstile captcha info, `/api/v3/auth/login`, 2FA, logout), token refresh, profile/subscription/creator queries |
-| `connection` | `useTVServer` — the remote connection server (TCP on port 9999 + Bonjour/Zeroconf discovery) that companion apps connect to |
+| `companion` | `protocol.ts` — the TV ↔ phone protocol on the local network (Bonjour `_sinkplane._tcp`, one JSON line each way over TCP): message types, encoding and validation, the device sign-in URL. Native-free: the TV app serves and advertises, the mobile app browses and connects, each with its own sockets |
 | `videos` | TanStack Query hooks for Floatplane content (videos, posts, delivery, progress, history) |
 | `storage` | `useStorageState` — secure-store backed state hook |
 | `theme` | `ThemeProvider` / `useTheme` / `useColorScheme` / `useThemeColor` |
 | `constants` | Floatplane API + OIDC endpoints, shared colors |
-| `types` | Floatplane API response types + TV companion protocol types |
+| `types` | Floatplane API response types |
 
-The published package ships **compiled JS + `.d.ts`** in `dist/` (built by CI with `tsc`, ESM syntax consumed by Metro/Babel — not plain Node). React 19 and react-native (`react-native-tvos` on TV) are assumed; native deps (`expo-secure-store`, `react-native-tcp-socket`, `react-native-zeroconf`, `expo-device`, `expo-crypto`, `expo-network`, `@preeternal/react-native-cookie-manager`) are peer dependencies that the consuming app must install and link.
+The published package ships **compiled JS + `.d.ts`** in `dist/` (built by CI with `tsc`, ESM syntax consumed by Metro/Babel — not plain Node). React 19 and react-native (`react-native-tvos` on TV) are assumed; `@tanstack/react-query` and `expo-secure-store` are peer dependencies that the consuming app must install and link.
 
 **This repo intentionally has no `node_modules` of its own.** All dependencies resolve from the consuming app's single hoisted `node_modules` (matching how a git dependency resolves on EAS) — achieved with a `node_modules` symlink so every tool (tsc, Jest, Metro) resolves the exact same module instances as the app:
 
@@ -32,12 +32,10 @@ pnpm run typecheck # tsc resolves through the sibling install
 > `pnpm-workspace.yaml` disables pnpm's automatic install/verify-before-script
 > behavior for this reason.
 
-> Note for `@preeternal/react-native-cookie-manager` on tvOS: the consuming app must apply the podspec patch (see `patches/` in sinkplane-tv).
-
 ## Usage
 
 ```ts
-import { SessionProvider, useTVServer, useGetVideos } from '@sinkplane/shared';
+import { SessionProvider, useGetVideos } from '@sinkplane/shared';
 ```
 
 Some type modules collide with the content-side names (`Creator`, `Channel`, `SubscriptionPlan`) — import those via subpath:
