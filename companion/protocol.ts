@@ -10,7 +10,10 @@ import { OIDC_DEVICE_VERIFICATION_URL } from '../constants/api';
  *   with one response line and closes. A line is a JSON object with `v` (the protocol version), ending
  *   in `\n`, at most `COMPANION_MAX_LINE_LENGTH` characters.
  * - Requests: `status` (the TV's name, whether it is signed in and, while it shows a sign-in code, that
- *   code) and `play` (open a post on the TV; only when it is signed in).
+ *   code), `play` (open a post on the TV; only when it is signed in) and `queue` (add a post to the end of
+ *   the TV's play queue; only when it is signed in, and only to TVs whose status lists the `queue` feature).
+ * - Features: what a TV can do beyond `status` and `play`, listed in its status. Requests are added this way
+ *   without a new protocol version: a TV that doesn't list a feature answers its request with `bad-request`.
  * - Nothing secret crosses the network. A signed-out TV shares its OIDC device code, which it already
  *   shows on screen; the phone opens `deviceVerificationUrl(code)` and the user approves the TV's own
  *   sign-in on auth.floatplane.com. Never open a URL that came from the network.
@@ -30,7 +33,13 @@ const MAX_NAME_LENGTH = 64;
 export const COMPANION_TXT_VERSION = 'v';
 export const COMPANION_TXT_ID = 'id';
 
-export type CompanionRequest = { readonly type: 'status' } | { readonly type: 'play'; readonly postId: string };
+export type CompanionRequest =
+  { readonly type: 'status' } | { readonly type: 'play'; readonly postId: string } | { readonly type: 'queue'; readonly postId: string };
+
+/** Requests beyond `status` and `play` that a TV takes (0.3.0+; TVs before it list none). */
+export type CompanionFeature = 'queue';
+
+export const COMPANION_FEATURES: readonly CompanionFeature[] = ['queue'];
 
 /** The code a signed-out TV shows (Floatplane's OIDC device flow) and how long it stays valid. */
 export interface TvSignInCode {
@@ -44,9 +53,12 @@ export interface TvStatus {
   readonly signedIn: boolean;
   /** The code on screen while the TV is signed out, `null` otherwise (or before it has one). */
   readonly signIn: TvSignInCode | null;
+  /** The optional requests this TV takes (empty from TVs that predate features). */
+  readonly features: readonly CompanionFeature[];
 }
 
-export type CompanionErrorCode = 'bad-request' | 'signed-out' | 'unsupported-version';
+/** `unavailable`: the TV couldn't load that post (not found, not on the TV's account, or no answer). */
+export type CompanionErrorCode = 'bad-request' | 'signed-out' | 'unsupported-version' | 'unavailable';
 
 export type CompanionResponse = TvStatus | { readonly type: 'ok' } | { readonly type: 'error'; readonly code: CompanionErrorCode };
 
@@ -90,7 +102,9 @@ function parseObject(line: string): JsonObject | null {
 
 function requestOf(message: JsonObject): CompanionRequest | null {
   if (message.type === 'status') return { type: 'status' };
-  if (message.type === 'play' && isCompanionPostId(message.postId)) return { type: 'play', postId: message.postId };
+  if ((message.type === 'play' || message.type === 'queue') && isCompanionPostId(message.postId)) {
+    return { type: message.type, postId: message.postId };
+  }
   return null;
 }
 
@@ -111,14 +125,25 @@ function signInCodeOf(value: unknown): TvSignInCode | null | undefined {
   return { userCode, expiresInSeconds };
 }
 
+/** The known features a status lists, once each; unknown ones (from newer TVs) are left out. */
+function featuresOf(value: unknown): readonly CompanionFeature[] {
+  return Array.isArray(value) ? COMPANION_FEATURES.filter(feature => value.some(item => item === feature)) : [];
+}
+
 function statusOf(message: JsonObject): TvStatus | null {
   const { name, signedIn } = message;
   const signIn = signInCodeOf(message.signIn);
   if (typeof name !== 'string' || typeof signedIn !== 'boolean' || signIn === undefined) return null;
-  return { type: 'status', name: name.slice(0, MAX_NAME_LENGTH), signedIn, signIn: signedIn ? null : signIn };
+  return {
+    type: 'status',
+    name: name.slice(0, MAX_NAME_LENGTH),
+    signedIn,
+    signIn: signedIn ? null : signIn,
+    features: featuresOf(message.features),
+  };
 }
 
-const ERROR_CODES: readonly CompanionErrorCode[] = ['bad-request', 'signed-out', 'unsupported-version'];
+const ERROR_CODES: readonly CompanionErrorCode[] = ['bad-request', 'signed-out', 'unsupported-version', 'unavailable'];
 
 function isErrorCode(value: unknown): value is CompanionErrorCode {
   return ERROR_CODES.some(code => code === value);
