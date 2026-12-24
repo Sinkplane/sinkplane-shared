@@ -1,13 +1,14 @@
-import { useEffect, useCallback, useReducer } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import * as SecureStore from 'expo-secure-store';
 
-type UseStateHook<T> = [[boolean, T | null], (value: T | null) => void];
+type AsyncState<T> = [boolean, T | null];
+type UseStateHook<T> = [AsyncState<T>, (value: T | null) => void];
 
-function useAsyncState<T>(initialValue: [boolean, T | null] = [true, null]): UseStateHook<T> {
-  return useReducer(
-    (state: [boolean, T | null], action: T | null = null): [boolean, T | null] => [false, action],
-    initialValue
-  ) as UseStateHook<T>;
+interface StorageStore<T> {
+  readonly key: string;
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => AsyncState<T>;
+  set: (value: T | null) => void;
 }
 
 export async function setStorageItemAsync<T>(key: string, value: T | null) {
@@ -18,33 +19,80 @@ export async function setStorageItemAsync<T>(key: string, value: T | null) {
   }
 }
 
-export function useStorageState<T = string | null | undefined>(key: string): UseStateHook<T> {
-  // Public
-  const [state, setState] = useAsyncState<T>();
+export async function getStorageItemAsync<T>(key: string): Promise<T | null> {
+  try {
+    const value = await SecureStore.getItemAsync(key);
+    if (!value) {
+      return null;
+    }
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return value as T;
+    }
+  } catch {
+    return null;
+  }
+}
 
-  // Get
-  useEffect(() => {
-    SecureStore.getItemAsync(key).then((value: string | null) => {
-      if (value) {
-        try {
-          setState(JSON.parse(value) as T);
-        } catch {
-          setState(value as T);
-        }
-      } else {
-        setState(null);
+function createStorageStore<T>(key: string): StorageStore<T> {
+  let state: AsyncState<T> = [true, null];
+  let generation = 0;
+  let started = false;
+  const listeners = new Set<() => void>();
+
+  const emit = (next: AsyncState<T>) => {
+    state = next;
+    listeners.forEach((listener) => listener());
+  };
+
+  const load = () => {
+    const current = ++generation;
+    void getStorageItemAsync<T>(key).then((value) => {
+      if (generation === current && state[0]) {
+        emit([false, value]);
       }
     });
-  }, [key]);
+  };
 
-  // Set
-  const setValue = useCallback(
-    (value: T | null) => {
-      setState(value);
-      setStorageItemAsync(key, value);
+  return {
+    key,
+    subscribe(listener) {
+      listeners.add(listener);
+      if (!started) {
+        started = true;
+        load();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          generation += 1;
+          started = false;
+        }
+      };
     },
-    [key]
-  );
+    getSnapshot() {
+      return state;
+    },
+    set(value) {
+      generation += 1;
+      emit([false, value]);
+      void setStorageItemAsync(key, value);
+    },
+  };
+}
 
-  return [state, setValue];
+export function useStorageState<T = string | null | undefined>(key: string): UseStateHook<T> {
+  const [store, setStore] = useState<StorageStore<T>>(() => createStorageStore<T>(key));
+  let activeStore = store;
+  if (activeStore.key !== key) {
+    activeStore = createStorageStore<T>(key);
+    setStore(activeStore);
+  }
+  const state = useSyncExternalStore(
+    activeStore.subscribe,
+    activeStore.getSnapshot,
+    activeStore.getSnapshot,
+  );
+  return [state, activeStore.set];
 }

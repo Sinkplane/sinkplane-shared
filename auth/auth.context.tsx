@@ -1,9 +1,9 @@
-import { use, createContext, PropsWithChildren, useState, useEffect, useRef, useCallback } from 'react';
+import { use, createContext, PropsWithChildren, useState, useSyncExternalStore } from 'react';
 
 import { Creator } from '../types/creator-list.interface';
 import { Subscription } from '../types/subscriptions.interface';
 import { User } from '../types/user.interface';
-import { useStorageState } from '../storage/useStorageState';
+import { getStorageItemAsync, setStorageItemAsync } from '../storage/useStorageState';
 import { fetchSubscriptions } from './useGetSubscription';
 import { fetchCreatorList } from './useGetCreatorList';
 import { refreshAccessToken, isTokenExpiringSoon } from './tokenRefresh';
@@ -37,8 +37,11 @@ export interface AuthState {
   retry: () => Promise<void>;
 }
 
+const REFRESH_CHECK_INTERVAL_MS = 60 * 1000;
+const REFRESH_BUFFER_MINUTES = 5;
+
 const AuthContext = createContext<AuthState>({
-  signIn: _ => null,
+  signIn: () => null,
   signOut: () => null,
   setSubscription: () => null,
   setCreator: () => null,
@@ -53,11 +56,349 @@ const AuthContext = createContext<AuthState>({
  * subscriptions or creators. Anything else (no network: React Native's fetch throws a TypeError, Expo's
  * a FetchError; timeouts; 5xx) leaves the session as is.
  */
-const rejectsSession = (err: unknown): boolean => typeof err === 'string' || (err instanceof ApiStatusError && err.rejectsSession);
+const rejectsSession = (err: unknown): boolean =>
+  typeof err === 'string' || (err instanceof ApiStatusError && err.rejectsSession);
 
 // Only a known, passed expiration counts (password-login sessions have none).
 const hasExpired = (tokenExpiration: string | null | undefined): boolean =>
   !!tokenExpiration && new Date(tokenExpiration).getTime() <= Date.now();
+
+function normalizeExpiration(tokenExpiration?: Date | string): string | null {
+  if (typeof tokenExpiration === 'string') {
+    return tokenExpiration;
+  }
+  if (tokenExpiration instanceof Date) {
+    return tokenExpiration.toISOString();
+  }
+  return null;
+}
+
+function parseStoredUser(raw: unknown): User | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as User;
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof raw === 'object') {
+    return raw as User;
+  }
+  return undefined;
+}
+
+interface SessionStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => AuthState;
+}
+
+function createSessionStore(): SessionStore {
+  const listeners = new Set<() => void>();
+  let active = false;
+  let session = 0;
+  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  let isRefreshing = false;
+
+  const clearRefreshTimer = () => {
+    if (refreshTimer !== null) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  };
+
+  const emit = (patch: Partial<AuthState>) => {
+    snapshot = { ...snapshot, ...patch };
+    listeners.forEach((listener) => listener());
+  };
+
+  const clearCredentials = () => {
+    session += 1;
+    clearRefreshTimer();
+    emit({
+      isLoading: false,
+      offline: false,
+      token: undefined,
+      user: undefined,
+      refreshToken: undefined,
+      tokenExpiration: undefined,
+      subscriptions: undefined,
+      subscription: undefined,
+      creators: undefined,
+      creator: undefined,
+    });
+    void setStorageItemAsync('fptoken', null);
+    void setStorageItemAsync('fpuser', null);
+    void setStorageItemAsync('fprefreshToken', null);
+    void setStorageItemAsync('fptokenExpiration', null);
+  };
+
+  const handleFetchErr = (err?: unknown) => {
+    console.error('[Auth] Error during data fetch:', err);
+    // Offline is not signed out: keep the stored session unless it was rejected or has expired.
+    if (!rejectsSession(err) && !hasExpired(snapshot.tokenExpiration)) {
+      emit({ offline: true });
+      return err;
+    }
+    clearCredentials();
+    return err;
+  };
+
+  const fetchSubscriptionCreators = async (
+    t: string,
+    te?: string,
+    isStale: () => boolean = () => false,
+  ) => {
+    const subscriptionsResult = await fetchSubscriptions(t, te);
+    if (isStale()) return;
+    if (!subscriptionsResult || subscriptionsResult.length === 0) {
+      return handleFetchErr('No subscriptions found');
+    }
+
+    emit({
+      subscriptions: subscriptionsResult,
+      subscription: subscriptionsResult[0],
+    });
+
+    const creatorIds = subscriptionsResult.map((sub) => sub.creator);
+    const creatorsListResult = await fetchCreatorList(t, te, creatorIds);
+    if (isStale()) return;
+    if (!creatorsListResult || creatorsListResult.length === 0) {
+      return handleFetchErr('No creators found');
+    }
+
+    emit({
+      creators: creatorsListResult,
+      creator: creatorsListResult[0],
+      offline: false,
+    });
+  };
+
+  const startRefreshTimer = () => {
+    clearRefreshTimer();
+    if (!snapshot.token || !snapshot.refreshToken) {
+      return;
+    }
+    refreshTimer = setInterval(() => {
+      if (isTokenExpiringSoon(snapshot.tokenExpiration, REFRESH_BUFFER_MINUTES)) {
+        console.info('[Auth] Token expiring soon, triggering proactive refresh');
+        void refreshSession().catch((error) => {
+          console.error('[Auth] Proactive refresh failed:', error);
+        });
+      }
+    }, REFRESH_CHECK_INTERVAL_MS);
+  };
+
+  const refreshSession = async (): Promise<string | null> => {
+    const currentRefreshToken = snapshot.refreshToken;
+    if (!currentRefreshToken) {
+      // eslint-disable-next-line no-console
+      console.warn('[Auth] No refresh token available');
+      return null;
+    }
+
+    if (isRefreshing) {
+      console.info('[Auth] Refresh already in progress');
+      return snapshot.token ?? null;
+    }
+
+    const currentSession = session;
+    const isStale = () => session !== currentSession;
+    isRefreshing = true;
+    console.info('[Auth] Refreshing access token...');
+
+    try {
+      const result = await refreshAccessToken(currentRefreshToken);
+      if (isStale()) return null;
+
+      const newExpiration = new Date(Date.now() + result.expiresIn * 1000).toISOString();
+      const nextRefreshToken =
+        result.refreshToken && result.refreshToken !== currentRefreshToken
+          ? result.refreshToken
+          : currentRefreshToken;
+
+      emit({
+        token: result.accessToken,
+        tokenExpiration: newExpiration,
+        refreshToken: nextRefreshToken,
+      });
+      void setStorageItemAsync('fptoken', result.accessToken);
+      void setStorageItemAsync('fptokenExpiration', newExpiration);
+      if (nextRefreshToken !== currentRefreshToken) {
+        void setStorageItemAsync('fprefreshToken', nextRefreshToken);
+      }
+
+      startRefreshTimer();
+      console.info('[Auth] Token refreshed successfully, expires at:', newExpiration);
+      return result.accessToken;
+    } catch (error) {
+      if (!isStale()) {
+        console.error('[Auth] Token refresh failed:', error);
+        handleFetchErr(error);
+      }
+      return null;
+    } finally {
+      isRefreshing = false;
+    }
+  };
+
+  const retry = async () => {
+    const currentToken = snapshot.token;
+    if (!currentToken) return;
+    const currentSession = session;
+    const isStale = () => session !== currentSession;
+    try {
+      await fetchSubscriptionCreators(currentToken, snapshot.tokenExpiration || undefined, isStale);
+    } catch (error) {
+      if (!isStale()) handleFetchErr(error);
+    }
+  };
+
+  const signIn = async ({ token: t, user: u, tokenExpiration: tE, refreshToken: rT }: SignInParams) => {
+    const currentSession = ++session;
+    const isStale = () => session !== currentSession;
+    const safeExpiration = normalizeExpiration(tE);
+
+    console.info('[Auth] Signing in user:', u);
+    emit({
+      token: t,
+      user: u,
+      tokenExpiration: safeExpiration ?? undefined,
+      ...(rT ? { refreshToken: rT } : {}),
+      offline: false,
+    });
+    void setStorageItemAsync('fptoken', t);
+    void setStorageItemAsync('fpuser', JSON.stringify(u));
+    void setStorageItemAsync('fptokenExpiration', safeExpiration);
+    if (rT) {
+      void setStorageItemAsync('fprefreshToken', rT);
+    }
+    startRefreshTimer();
+
+    try {
+      await fetchSubscriptionCreators(t, safeExpiration ?? undefined, isStale);
+    } catch (error) {
+      if (!isStale()) {
+        console.error('[Auth] Error during sign-in:', error);
+        handleFetchErr(error);
+      }
+    } finally {
+      if (!isStale()) {
+        emit({ isLoading: false });
+      }
+    }
+  };
+
+  const signOut = () => {
+    clearCredentials();
+  };
+
+  const setSubscription = (next: Subscription) => {
+    emit({ subscription: next });
+  };
+
+  const setCreator = (next: Creator) => {
+    emit({ creator: next });
+  };
+
+  const bootstrap = async () => {
+    const currentSession = ++session;
+    const isStale = () => session !== currentSession;
+    registerRefreshCallback(refreshSession);
+
+    const [token, tokenExpiration, refreshToken, rawUser] = await Promise.all([
+      getStorageItemAsync<string>('fptoken'),
+      getStorageItemAsync<string>('fptokenExpiration'),
+      getStorageItemAsync<string>('fprefreshToken'),
+      getStorageItemAsync<unknown>('fpuser'),
+    ]);
+    if (isStale()) return;
+
+    if (!token) {
+      emit({
+        user: undefined,
+        subscriptions: undefined,
+        subscription: undefined,
+        creators: undefined,
+        creator: undefined,
+        token: null,
+        tokenExpiration: null,
+        refreshToken: null,
+        isLoading: false,
+      });
+      return;
+    }
+
+    emit({
+      token,
+      tokenExpiration,
+      refreshToken,
+      user: parseStoredUser(rawUser),
+    });
+    startRefreshTimer();
+
+    let activeToken = token;
+    let activeExpiration = tokenExpiration ?? undefined;
+
+    if (refreshToken && isTokenExpiringSoon(tokenExpiration, REFRESH_BUFFER_MINUTES)) {
+      console.info('[Auth] Token already expiring soon on load, refreshing immediately');
+      await refreshSession();
+      if (isStale()) return;
+      if (!snapshot.token) {
+        emit({ isLoading: false });
+        return;
+      }
+      activeToken = snapshot.token;
+      activeExpiration = snapshot.tokenExpiration ?? undefined;
+    }
+
+    try {
+      console.info('[Auth] Starting to fetch data...');
+      await fetchSubscriptionCreators(activeToken, activeExpiration, isStale);
+    } catch (error) {
+      if (!isStale()) handleFetchErr(error);
+    } finally {
+      if (!isStale()) {
+        emit({ isLoading: false });
+      }
+    }
+  };
+
+  let snapshot: AuthState = {
+    signIn,
+    signOut,
+    setSubscription,
+    setCreator,
+    isLoading: true,
+    refreshSession,
+    offline: false,
+    retry,
+  };
+
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      if (!active) {
+        active = true;
+        void bootstrap();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          active = false;
+          session += 1;
+          clearRefreshTimer();
+          unregisterRefreshCallback();
+        }
+      };
+    },
+    getSnapshot() {
+      return snapshot;
+    },
+  };
+}
 
 // This hook can be used to access the user info.
 export function useSession() {
@@ -70,245 +411,8 @@ export function useSession() {
 }
 
 export function SessionProvider({ children }: PropsWithChildren) {
-  const [[tokenLoading, token], setToken] = useStorageState('fptoken');
-  const [[tokenExpirationLoading, tokenExpiration], setTokenExpiration] = useStorageState('fptokenExpiration');
-  const [[refreshTokenLoading, refreshToken], setRefreshToken] = useStorageState('fprefreshToken');
-  const [[userLoading, user], setUser] = useStorageState('fpuser');
-  const [isLoading, setIsLoading] = useState(true);
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>();
-  const [subscription, setSubscription] = useState<Subscription>();
-  const [creators, setCreators] = useState<Creator[]>();
-  const [creator, setCreator] = useState<Creator>();
-  // The session couldn't be checked for lack of network: kept as is (offline mode) until retry().
-  const [offline, setOffline] = useState(false);
-  // Read by error handlers that callbacks captured earlier (refreshSession), so they see the
-  // latest expiration.
-  const tokenExpirationRef = useRef(tokenExpiration);
-  tokenExpirationRef.current = tokenExpiration;
-  // Bumped on sign-in / sign-out, so a retry() still in flight can't touch a later session.
-  const sessionRef = useRef(0);
+  const [store] = useState(createSessionStore);
+  const auth = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
-  // Ref for proactive refresh timer
-  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Guard to prevent multiple simultaneous refreshes
-  const isRefreshingRef = useRef(false);
-
-  const clearRefreshTimer = useCallback(() => {
-    if (refreshTimerRef.current) {
-      clearInterval(refreshTimerRef.current);
-      refreshTimerRef.current = null;
-    }
-  }, []);
-
-  const handleFetchErr = (err?: Error | unknown) => {
-    console.error('[Auth] Error during data fetch:', err);
-    // Offline is not signed out: keep the stored session unless it was rejected or has expired.
-    if (!rejectsSession(err) && !hasExpired(tokenExpirationRef.current)) {
-      setOffline(true);
-      return err;
-    }
-    setOffline(false);
-    setToken(undefined);
-    setUser(undefined);
-    setRefreshToken(undefined);
-    setTokenExpiration(undefined);
-    return err;
-  };
-
-  const fetchSubscriptionCreators = async (t: string, _te?: string, isStale: () => boolean = () => false) => {
-    // Fetch subscriptions using Bearer token
-    const subscriptionsResult = await fetchSubscriptions(t, _te);
-    if (isStale()) return;
-    if (!subscriptionsResult || subscriptionsResult.length === 0) return handleFetchErr('No subscriptions found');
-
-    setSubscriptions(subscriptionsResult);
-    setSubscription(subscriptionsResult[0]);
-    // Fetch creators for the subscriptions
-    const creatorIds = subscriptionsResult.map(sub => sub.creator);
-    const creatorsListResult = await fetchCreatorList(t, _te, creatorIds);
-    if (isStale()) return;
-    if (!creatorsListResult || creatorsListResult.length === 0) {
-      return handleFetchErr('No creators found');
-    }
-
-    setCreators(creatorsListResult);
-    setCreator(creatorsListResult[0]);
-    setOffline(false);
-  };
-
-  // Loads the subscriptions again, e.g. after an offline launch.
-  const retry = async () => {
-    if (!token) return;
-    const session = sessionRef.current;
-    const isStale = () => sessionRef.current !== session;
-    try {
-      await fetchSubscriptionCreators(token, tokenExpiration || undefined, isStale);
-    } catch (error) {
-      if (!isStale()) handleFetchErr(error);
-    }
-  };
-
-  // Refresh the session using the stored refresh token
-  const refreshSession = useCallback(async (): Promise<string | null> => {
-    if (!refreshToken) {
-      // eslint-disable-next-line no-console
-      console.warn('[Auth] No refresh token available');
-      return null;
-    }
-
-    if (isRefreshingRef.current) {
-      console.info('[Auth] Refresh already in progress');
-      return token ?? null;
-    }
-
-    isRefreshingRef.current = true;
-    console.info('[Auth] Refreshing access token...');
-
-    try {
-      const result = await refreshAccessToken(refreshToken);
-      const newExpiration = new Date(Date.now() + result.expiresIn * 1000).toISOString();
-
-      setToken(result.accessToken);
-      setTokenExpiration(newExpiration);
-
-      // Update refresh token if the provider rotates it
-      if (result.refreshToken && result.refreshToken !== refreshToken) {
-        setRefreshToken(result.refreshToken);
-      }
-
-      console.info('[Auth] Token refreshed successfully, expires at:', newExpiration);
-      return result.accessToken;
-    } catch (error) {
-      console.error('[Auth] Token refresh failed:', error);
-      // If refresh fails, the refresh token is likely expired/revoked — sign out
-      handleFetchErr(error);
-      return null;
-    } finally {
-      isRefreshingRef.current = false;
-    }
-  }, [refreshToken, token, setToken, setTokenExpiration, setRefreshToken]);
-
-  // Register the refresh callback with the API client
-  useEffect(() => {
-    registerRefreshCallback(refreshSession);
-    return () => {
-      unregisterRefreshCallback();
-    };
-  }, [refreshSession]);
-
-  // Proactive token refresh timer
-  useEffect(() => {
-    clearRefreshTimer();
-
-    if (!token || !refreshToken) {
-      return;
-    }
-
-    // Check every 60 seconds if the token needs refreshing
-    refreshTimerRef.current = setInterval(async () => {
-      if (isTokenExpiringSoon(tokenExpiration, 5)) {
-        console.info('[Auth] Token expiring soon, triggering proactive refresh');
-        try {
-          await refreshSession();
-        } catch (error) {
-          console.error('[Auth] Proactive refresh failed:', error);
-        }
-      }
-    }, 60 * 1000); // Check every minute
-
-    return clearRefreshTimer;
-  }, [token, refreshToken, tokenExpiration, clearRefreshTimer, refreshSession]);
-
-  // Also do an immediate check on mount/when token changes
-  useEffect(() => {
-    if (token && refreshToken && isTokenExpiringSoon(tokenExpiration, 5) && !isRefreshingRef.current) {
-      console.info('[Auth] Token already expiring soon on load, refreshing immediately');
-      refreshSession();
-    }
-  }, [token, refreshToken, tokenExpiration, refreshSession]);
-
-  useEffect(() => {
-    if (token && !tokenLoading && !userLoading && !tokenExpirationLoading && !refreshTokenLoading) {
-      const fetchData = async () => {
-        console.info('[Auth] Starting to fetch data...');
-        try {
-          await fetchSubscriptionCreators(token, tokenExpiration || undefined);
-        } catch (error) {
-          handleFetchErr(error);
-        } finally {
-          setIsLoading(false);
-        }
-      };
-
-      fetchData();
-    } else if (!token && !tokenLoading) {
-      setUser(undefined);
-      setSubscriptions(undefined);
-      setSubscription(undefined);
-      setCreators(undefined);
-      setCreator(undefined);
-      setIsLoading(false);
-    } else {
-      console.info('[Auth] Waiting for token to load...');
-    }
-  }, [token, tokenLoading, setToken]);
-
-  const signIn = async ({ token: t, user: u, tokenExpiration: tE, refreshToken: rT }: SignInParams) => {
-    try {
-      console.info('[Auth] Signing in user:', u);
-      sessionRef.current += 1;
-
-      setToken(t);
-      setUser(JSON.stringify(u));
-      setTokenExpiration(tE && typeof tE === 'string' ? tE : tE instanceof Date ? tE.toISOString() : undefined);
-      if (rT) {
-        setRefreshToken(rT);
-      }
-
-      // Fetch subscriptions using the Bearer token
-      const safeExpiration = tE && typeof tE === 'string' ? tE : tE instanceof Date ? tE.toISOString() : undefined;
-      await fetchSubscriptionCreators(t, safeExpiration);
-      setIsLoading(false);
-    } catch (error) {
-      console.error('[Auth] Error during sign-in:', error);
-      handleFetchErr(error);
-    }
-  };
-  const signOut = async () => {
-    sessionRef.current += 1;
-    clearRefreshTimer();
-    setToken(undefined);
-    setUser(undefined);
-    setSubscriptions(undefined);
-    setCreators(undefined);
-    setCreator(undefined);
-    setRefreshToken(undefined);
-    setTokenExpiration(undefined);
-    setOffline(false);
-  };
-
-  return (
-    <AuthContext
-      value={{
-        signIn,
-        signOut,
-        setSubscription,
-        setCreator,
-        token,
-        tokenExpiration,
-        refreshToken,
-        user: user ? JSON.parse(user) : undefined,
-        subscriptions,
-        subscription,
-        creators,
-        creator,
-        isLoading,
-        refreshSession,
-        offline,
-        retry,
-      }}
-    >
-      {children}
-    </AuthContext>
-  );
+  return <AuthContext value={auth}>{children}</AuthContext>;
 }
